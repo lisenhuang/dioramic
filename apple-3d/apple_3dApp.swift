@@ -9,9 +9,13 @@ import SwiftUI
 
 @main
 struct apple_3dApp: App {
+    @State private var app = AppModel()
+
     var body: some Scene {
         WindowGroup {
             ContentView()
+                .environment(app)
+                .preferredColorScheme(.dark)
         }
     }
 }

@@ -1,0 +1,45 @@
+//
+//  ParallaxTuning.swift
+//  apple-3d
+//
+//  All the "feel" constants in one place, surfaced live in the debug panel so
+//  they can be dialed in against the iOS 26 Photos app on-device. Also defines
+//  the GPU uniform struct — its layout MUST stay in sync with the Metal struct
+//  in SpatialScene.metal.
+//
+
+import simd
+
+nonisolated struct ParallaxTuning: Equatable, Sendable {
+    /// World-space z displacement per unit of disparity. Larger = deeper scene.
+    var depthScale: Float = 0.14
+    /// Max camera translation from center, in world units (~% of plane size).
+    /// Kept deliberately small — matches Photos' "diorama" range and hides artifacts.
+    var maxOffset: Float = 0.06
+    /// Device tilt angle (radians) that maps to full offset via tanh saturation.
+    var maxAngle: Float = 12 * .pi / 180
+    /// Exponential smoothing time constant (seconds).
+    var smoothingTau: Float = 0.08
+    /// Vertical field of view (degrees).
+    var fovYDegrees: Float = 40
+    /// Plane scale margin so parallax never exposes the plane's edge.
+    var overscan: Float = 1.03
+    /// Grid resolution (cells per side). 384 → ~443k triangles.
+    var gridCells: Int = 384
+
+    var invertX: Bool = false
+    var invertY: Bool = false
+    /// Flip near/far. Inverting disparity is equivalent to negating the depth
+    /// displacement, so this is a live toggle (no re-conversion needed).
+    var invertDepth: Bool = false
+}
+
+/// Vertex-shader uniforms. Field order and types MUST match `Uniforms` in
+/// SpatialScene.metal exactly (mvp first for 16-byte alignment).
+nonisolated struct Uniforms {
+    var mvp: simd_float4x4
+    var gridVerts: SIMD2<Float>
+    var planeHalfSize: SIMD2<Float>
+    var depthScale: Float
+    var subjectDisparity: Float
+}
