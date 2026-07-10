@@ -15,7 +15,13 @@ nonisolated enum TextureFactory {
     /// Decodes into a canonical RGBA8/sRGB buffer and uploads explicitly, so the
     /// channel order is identical regardless of the source image's byte order
     /// (MTKTextureLoader can otherwise produce R/B-swapped textures).
-    static func colorTexture(from image: CGImage, device: MTLDevice) throws -> MTLTexture {
+    ///
+    /// - Parameter mipmapped: generate a mip chain. The display color is shown
+    ///   minified (a ~2–3k photo on a smaller drawable), so mips + anisotropic
+    ///   sampling are what keep fine detail — hair, fabric weave — from aliasing
+    ///   and shimmering as the scene moves. Textures only read by compute at
+    ///   level 0 pass `false`.
+    static func colorTexture(from image: CGImage, device: MTLDevice, mipmapped: Bool = true) throws -> MTLTexture {
         let w = image.width, h = image.height
         let bytesPerRow = w * 4
         var data = [UInt8](repeating: 0, count: bytesPerRow * h)
@@ -29,7 +35,7 @@ nonisolated enum TextureFactory {
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
 
         let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm_srgb, width: w, height: h, mipmapped: false)
+            pixelFormat: .rgba8Unorm_srgb, width: w, height: h, mipmapped: mipmapped)
         desc.usage = .shaderRead
         desc.storageMode = .shared
         guard let tex = device.makeTexture(descriptor: desc) else {
@@ -38,6 +44,14 @@ nonisolated enum TextureFactory {
         data.withUnsafeBytes {
             tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0,
                         withBytes: $0.baseAddress!, bytesPerRow: bytesPerRow)
+        }
+        if mipmapped, tex.mipmapLevelCount > 1,
+           let cb = MetalContext.shared.commandQueue.makeCommandBuffer(),
+           let blit = cb.makeBlitCommandEncoder() {
+            blit.generateMipmaps(for: tex)
+            blit.endEncoding()
+            cb.commit()
+            cb.waitUntilCompleted()
         }
         return tex
     }

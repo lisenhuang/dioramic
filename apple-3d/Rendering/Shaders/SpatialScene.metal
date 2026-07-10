@@ -58,7 +58,11 @@ fragment float4 spatialFragment(VSOut in [[stage_in]],
                                 texture2d<float, access::sample> colorTex [[texture(0)]],
                                 texture2d<float, access::sample> replacementTex [[texture(1)]],
                                 texture2d<float, access::sample> matteTex [[texture(2)]]) {
-    constexpr sampler smp(filter::linear, address::clamp_to_edge);
+    // Trilinear + anisotropic so the minified high-res photo stays crisp along
+    // the surface without aliasing on fine detail. Non-mipmapped inputs
+    // (matte, replacement) simply resolve to level 0.
+    constexpr sampler smp(filter::linear, mip_filter::linear,
+                          max_anisotropy(8), address::clamp_to_edge);
     float4 c = colorTex.sample(smp, in.uv);
     float matte = u.layerOptions.y > 0.5 ? matteTex.sample(smp, in.uv).r : 1.0;
 

@@ -50,7 +50,7 @@ nonisolated struct LayeredStrategy: SceneConversionStrategy {
         let displayColor = try TextureFactory.colorTexture(from: display, device: device)
         let workingColor = (display.width == work.width && display.height == work.height)
             ? displayColor
-            : try TextureFactory.colorTexture(from: work, device: device)
+            : try TextureFactory.colorTexture(from: work, device: device, mipmapped: false)
         let dispLow = kernels.scalarTexture(depth.values, width: depth.width, height: depth.height)
         let dispWork = kernels.upsampleDisparity(dispLow, width: W, height: H)
         let dispSharp = kernels.sharpenDisparity(dispWork, guide: workingColor, iterations: 2)
