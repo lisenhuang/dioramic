@@ -42,5 +42,8 @@ nonisolated struct Uniforms {
     var planeHalfSize: SIMD2<Float>
     var depthScale: Float
     var subjectDisparity: Float
-    var isForeground: Float
+    /// x: foreground layer, y: has matte, z: has replacement color,
+    /// w: depth flattening. Kept as a SIMD4 so Swift and Metal share a
+    /// naturally 16-byte-aligned constant-buffer layout.
+    var layerOptions: SIMD4<Float>
 }

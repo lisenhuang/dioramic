@@ -16,7 +16,8 @@ final class SpatialRenderer: NSObject, MTKViewDelegate {
     private let queue: MTLCommandQueue
 
     private var pipeline: MTLRenderPipelineState!
-    private var depthState: MTLDepthStencilState!
+    private var backgroundDepthState: MTLDepthStencilState!
+    private var foregroundDepthState: MTLDepthStencilState!
     private var indexBuffer: MTLBuffer!
     private var indexCount = 0
     private var builtGridCells = 0
@@ -55,10 +56,19 @@ final class SpatialRenderer: NSObject, MTKViewDelegate {
         desc.depthAttachmentPixelFormat = .depth32Float
         pipeline = try! device.makeRenderPipelineState(descriptor: desc)
 
-        let dsd = MTLDepthStencilDescriptor()
-        dsd.depthCompareFunction = .less
-        dsd.isDepthWriteEnabled = true
-        depthState = device.makeDepthStencilState(descriptor: dsd)
+        let background = MTLDepthStencilDescriptor()
+        background.depthCompareFunction = .less
+        background.isDepthWriteEnabled = true
+        backgroundDepthState = device.makeDepthStencilState(descriptor: background)
+
+        // The foreground is an explicit LDI layer, not merely another piece of
+        // the same unreliable monocular mesh. Draw it over its inpainted
+        // background without changing the depth buffer, otherwise an unresolved
+        // background pixel can incorrectly occlude a person's silhouette.
+        let foreground = MTLDepthStencilDescriptor()
+        foreground.depthCompareFunction = .always
+        foreground.isDepthWriteEnabled = false
+        foregroundDepthState = device.makeDepthStencilState(descriptor: foreground)
     }
 
     /// Builds a shared triangle-strip-of-quads index buffer for an N×N cell grid.
@@ -127,15 +137,23 @@ final class SpatialRenderer: NSObject, MTKViewDelegate {
                                           scene: scene,
                                           tuning: tuning)
         encoder.setRenderPipelineState(pipeline)
-        encoder.setDepthStencilState(depthState)
         encoder.setCullMode(.none)
         for layer in scene.layers {
             var uniforms = base
-            uniforms.isForeground = layer.isForeground ? 1 : 0
+            uniforms.layerOptions = SIMD4(
+                layer.isForeground ? 1 : 0,
+                layer.matte == nil ? 0 : 1,
+                layer.replacementColor == nil ? 0 : 1,
+                min(1, max(0, layer.depthFlattening)))
+            encoder.setDepthStencilState(layer.isForeground ? foregroundDepthState : backgroundDepthState)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
             encoder.setVertexTexture(layer.disparity, index: 0)
             encoder.setFragmentTexture(layer.color, index: 0)
+            // Textures are always bound, even when the corresponding option is
+            // disabled, so the shader has no undefined resource access path.
+            encoder.setFragmentTexture(layer.replacementColor ?? layer.color, index: 1)
+            encoder.setFragmentTexture(layer.matte ?? layer.disparity, index: 2)
             encoder.drawIndexedPrimitives(type: .triangle,
                                           indexCount: indexCount,
                                           indexType: .uint32,

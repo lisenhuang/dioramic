@@ -164,20 +164,73 @@ kernel void makeForegroundColor(texture2d<float, access::read> color [[texture(0
     dst.write(float4(rgb, a), gid);
 }
 
-// Dilates a binary-ish mask (R) by taking the max over a radius.
-kernel void dilateMask(texture2d<float, access::read> src [[texture(0)]],
-                       texture2d<float, access::write> dst [[texture(1)]],
-                       constant int &radius [[buffer(0)]],
-                       uint2 gid [[thread_position_in_grid]]) {
+// Separable morphology avoids the old O(radius^2) full-frame dilation. At a
+// 2K working image a 17px radius used to make more than a billion texture
+// reads; two 1D passes give exactly the same square footprint at O(radius).
+kernel void dilateMaskHorizontal(texture2d<float, access::read> src [[texture(0)]],
+                                 texture2d<float, access::write> dst [[texture(1)]],
+                                 constant int &radius [[buffer(0)]],
+                                 uint2 gid [[thread_position_in_grid]]) {
+    uint w = src.get_width(), h = src.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float m = 0;
+    for (int dx = -radius; dx <= radius; dx++) {
+        int x = int(gid.x) + dx;
+        if (x >= 0 && x < int(w)) m = max(m, src.read(uint2(x, gid.y)).r);
+    }
+    dst.write(float4(m), gid);
+}
+
+kernel void dilateMaskVertical(texture2d<float, access::read> src [[texture(0)]],
+                               texture2d<float, access::write> dst [[texture(1)]],
+                               constant int &radius [[buffer(0)]],
+                               uint2 gid [[thread_position_in_grid]]) {
     uint w = src.get_width(), h = src.get_height();
     if (gid.x >= w || gid.y >= h) return;
     float m = 0;
     for (int dy = -radius; dy <= radius; dy++) {
-        for (int dx = -radius; dx <= radius; dx++) {
-            int2 p = int2(gid) + int2(dx, dy);
-            if (p.x < 0 || p.y < 0 || p.x >= int(w) || p.y >= int(h)) continue;
-            m = max(m, src.read(uint2(p)).r);
-        }
+        int y = int(gid.y) + dy;
+        if (y >= 0 && y < int(h)) m = max(m, src.read(uint2(gid.x, y)).r);
     }
     dst.write(float4(m), gid);
+}
+
+kernel void erodeMaskHorizontal(texture2d<float, access::read> src [[texture(0)]],
+                                texture2d<float, access::write> dst [[texture(1)]],
+                                constant int &radius [[buffer(0)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+    uint w = src.get_width(), h = src.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float m = 1;
+    for (int dx = -radius; dx <= radius; dx++) {
+        int x = int(gid.x) + dx;
+        // Outside the source is background, so edge-touching subjects erode
+        // correctly instead of retaining an unfillable boundary.
+        m = x >= 0 && x < int(w) ? min(m, src.read(uint2(x, gid.y)).r) : 0;
+    }
+    dst.write(float4(m), gid);
+}
+
+kernel void erodeMaskVertical(texture2d<float, access::read> src [[texture(0)]],
+                              texture2d<float, access::write> dst [[texture(1)]],
+                              constant int &radius [[buffer(0)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+    uint w = src.get_width(), h = src.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float m = 1;
+    for (int dy = -radius; dy <= radius; dy++) {
+        int y = int(gid.y) + dy;
+        m = y >= 0 && y < int(h) ? min(m, src.read(uint2(gid.x, y)).r) : 0;
+    }
+    dst.write(float4(m), gid);
+}
+
+kernel void innerMaskBand(texture2d<float, access::read> mask [[texture(0)]],
+                          texture2d<float, access::read> eroded [[texture(1)]],
+                          texture2d<float, access::write> dst [[texture(2)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    uint w = mask.get_width(), h = mask.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float band = max(0.0, mask.read(gid).r - eroded.read(gid).r);
+    dst.write(float4(band), gid);
 }

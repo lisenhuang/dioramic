@@ -83,6 +83,52 @@ struct apple_3dTests {
         let fraction = Double(changed) / Double(a.count / 4)
         #expect(fraction > 0.02, "parallax changed only \(fraction * 100)% of pixels")
     }
+
+    @Test func foregroundLayerWinsOverNearerBackgroundDepth() throws {
+        try #require(MetalContext.isSupported)
+        let device = MetalContext.shared.device
+        let w = 128, h = 128
+
+        let near = DepthMap(width: w, height: h, values: [Float](repeating: 1, count: w * h))
+        let far = DepthMap(width: w, height: h, values: [Float](repeating: 0, count: w * h))
+        let opaque = DepthMap(width: w, height: h, values: [Float](repeating: 1, count: w * h))
+        let red = try TextureFactory.colorTexture(
+            from: TestSupport.solidImage(CGColor(red: 1, green: 0, blue: 0, alpha: 1), width: w, height: h),
+            device: device)
+        let blue = try TextureFactory.colorTexture(
+            from: TestSupport.solidImage(CGColor(red: 0, green: 0, blue: 1, alpha: 1), width: w, height: h),
+            device: device)
+        let background = SceneLayer(color: red,
+                                    disparity: try TextureFactory.disparityTexture(from: near, device: device),
+                                    isForeground: false)
+        let foreground = SceneLayer(color: blue,
+                                    disparity: try TextureFactory.disparityTexture(from: far, device: device),
+                                    isForeground: true,
+                                    matte: try TextureFactory.disparityTexture(from: opaque, device: device))
+        let scene = SpatialScene(layers: [background, foreground], imageAspect: 1,
+                                 subjectDisparity: 0.5, depthScaleHint: 1)
+        let renderer = SpatialRenderer(scene: scene,
+                                       motion: MotionParallaxController(),
+                                       tuning: ParallaxTuning())
+        let output = try #require(renderer.renderOffscreen(
+            width: w, height: h, offset: SIMD2<Float>(0, 0)))
+        let bytes = TestSupport.readBGRA(output)
+        let center = ((h / 2) * w + (w / 2)) * 4
+
+        // The red background is geometrically nearer. The blue semantic
+        // foreground still needs to be visible, otherwise bad fill depth can
+        // punch a hole through the subject silhouette.
+        #expect(bytes[center] > bytes[center + 2], "foreground was rejected by background depth")
+    }
+
+    @Test func maskResamplingPreservesSoftEdges() {
+        let mask = SubjectMasker.Mask(width: 2, height: 2, values: [0, 1, 1, 0])
+        let sampled = SubjectMasker.resample(mask, toWidth: 3, toHeight: 3)
+
+        // The central output sample lies exactly between all four input pixels.
+        // Nearest-neighbour resampling would return a hard 0 or 1 here.
+        #expect(abs(sampled.values[4] - 0.5) < 0.01)
+    }
 }
 
 // MARK: - Helpers
@@ -114,6 +160,15 @@ enum TestSupport {
         }
         ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
         ctx.fill(CGRect(x: width / 3, y: height / 3, width: width / 3, height: height / 3))
+        return ctx.makeImage()!
+    }
+
+    static func solidImage(_ color: CGColor, width: Int, height: Int) -> CGImage {
+        let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.setFillColor(color)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
         return ctx.makeImage()!
     }
 

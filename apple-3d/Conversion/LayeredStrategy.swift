@@ -15,10 +15,16 @@ nonisolated struct LayeredStrategy: SceneConversionStrategy {
     var displayName: String { "Layered" }
     var invertDepth: Bool = false
 
-    /// Working resolution (long edge) for the whole pipeline.
-    var workingLongEdge: Int = 2048
-    /// Diffusion-fill passes — sets the width of the revealed background band.
-    var inpaintIterations: Int = 72
+    /// Render color and the Vision matte stay detailed enough for a modern
+    /// iPhone display. Depth and the small fill operation use `workingLongEdge`
+    /// below, so this does not turn every conversion into a 12 MP compute job.
+    var displayLongEdge: Int = 3072
+    /// Resolution for depth refinement and the narrow disocclusion fill.
+    var workingLongEdge: Int = 1536
+    /// Upper bound for the inside-subject band that can be revealed by the
+    /// deliberately small camera move. The diffusion fallback is never asked to
+    /// invent an entire person-sized background.
+    var maximumFillRadius: Int = 18
 
     func convert(
         image: CGImage,
@@ -27,9 +33,10 @@ nonisolated struct LayeredStrategy: SceneConversionStrategy {
     ) async throws -> SpatialScene {
 
         let kernels = try ComputeKernels()
-        let work = Self.downscale(image, maxLongEdge: workingLongEdge)
+        let display = Self.downscale(image, maxLongEdge: displayLongEdge)
+        let work = Self.downscale(display, maxLongEdge: workingLongEdge)
         let W = work.width, H = work.height
-        let aspect = Float(image.width) / Float(image.height)
+        let aspect = Float(display.width) / Float(display.height)
 
         // 1. Depth.
         progress(ConversionProgress(stage: .estimatingDepth, fraction: 0.12))
@@ -37,58 +44,83 @@ nonisolated struct LayeredStrategy: SceneConversionStrategy {
         let (depth, stats) = DepthPostProcess.normalize(rawDepth, invert: invertDepth)
         let depthScaleHint = max(0.05, min(1, stats.spread / 0.2))
 
-        // 2. Color + refined disparity at working resolution.
+        // 2. Keep an unblurred display image for rendering. The lower-resolution
+        // color texture only guides depth and supplies the small background fill.
         progress(ConversionProgress(stage: .refiningDepth, fraction: 0.30))
-        let color = try TextureFactory.colorTexture(from: work, device: device)
+        let displayColor = try TextureFactory.colorTexture(from: display, device: device)
+        let workingColor = (display.width == work.width && display.height == work.height)
+            ? displayColor
+            : try TextureFactory.colorTexture(from: work, device: device)
         let dispLow = kernels.scalarTexture(depth.values, width: depth.width, height: depth.height)
         let dispWork = kernels.upsampleDisparity(dispLow, width: W, height: H)
-        let dispSharp = kernels.sharpenDisparity(dispWork, guide: color, iterations: 2)
+        let dispSharp = kernels.sharpenDisparity(dispWork, guide: workingColor, iterations: 2)
 
-        // 3. Foreground mask — Vision subject lifting, with a depth-threshold
-        //    fallback (Vision subject lifting is unavailable on the Simulator and
-        //    on scenes with no salient subject).
+        // 3. Foreground mask. The Vision result is kept at display resolution;
+        // only a separate, reduced copy is used to find the subject depth pivot.
+        // A depth-only Otsu split is intentionally not used for rendering here:
+        // landscapes and screenshots often pass that test yet make a destructive
+        // fake foreground layer.
         progress(ConversionProgress(stage: .maskingSubject, fraction: 0.45))
-        let maskLowValues = Self.foregroundMask(image: work, depth: depth)
+        if let subject = SubjectMasker.mask(for: display) {
+            let displayMaskValues = SubjectMasker.resample(
+                subject, toWidth: display.width, toHeight: display.height)
+            if displayMaskValues.coverage > 0.03, displayMaskValues.coverage < 0.90 {
+                let depthMaskValues = SubjectMasker.resample(
+                    subject, toWidth: depth.width, toHeight: depth.height).values
+                let subjectDisparity = Self.median(of: depth.values, where: depthMaskValues)
 
-        if let maskLowValues {
-            let subjectDisparity = Self.median(of: depth.values, where: maskLowValues)
+                let workMaskValues = SubjectMasker.resample(
+                    subject, toWidth: W, toHeight: H).values
+                let maskWork = kernels.scalarTexture(workMaskValues, width: W, height: H)
+                let maskDisplay = kernels.scalarTexture(
+                    displayMaskValues.values, width: display.width, height: display.height)
 
-            // Upload the low-res mask and upsample to working resolution.
-            let maskLow = kernels.scalarTexture(maskLowValues, width: depth.width, height: depth.height)
-            let maskWork = kernels.upsampleDisparity(maskLow, width: W, height: H)
+                // 4. Only the inner edge band can be exposed at our maximum
+                // parallax. Fill it from the real background and leave the deep
+                // interior covered by the semantic foreground layer.
+                progress(ConversionProgress(stage: .inpainting, fraction: 0.60))
+                let fillRadius = min(maximumFillRadius, max(6, W / 160))
+                let eroded = kernels.erodeMask(maskWork, radius: fillRadius)
+                let revealBand = kernels.disocclusionBand(maskWork, eroded: eroded)
+                let fillIterations = fillRadius + 2
+                let bgColor = kernels.inpaintColor(
+                    workingColor, holeMask: maskWork, iterations: fillIterations)
+                let bgDisp = kernels.inpaintDisparity(
+                    dispSharp, holeMask: maskWork, iterations: fillIterations)
 
-            // 4. Inpaint the background behind a dilated subject hole.
-            progress(ConversionProgress(stage: .inpainting, fraction: 0.60))
-            let holeMask = kernels.dilateMask(maskWork, radius: max(2, W / 120))
-            let bgColor = kernels.inpaintColor(color, holeMask: holeMask, iterations: inpaintIterations)
-            let bgDisp = kernels.inpaintDisparity(dispSharp, holeMask: holeMask, iterations: inpaintIterations)
+                // 5. A one-pixel softening avoids a hard matte seam while
+                // retaining the original high-resolution Vision contour.
+                progress(ConversionProgress(stage: .buildingTextures, fraction: 0.85))
+                let fgMask = kernels.featherMask(maskDisplay, iterations: 1)
 
-            // 5. Foreground layer with a feathered alpha edge.
-            progress(ConversionProgress(stage: .buildingTextures, fraction: 0.85))
-            let fgMask = kernels.featherMask(maskWork, iterations: 2)
-            let fgColor = kernels.makeForegroundColor(color, mask: fgMask)
-
-            progress(ConversionProgress(stage: .buildingTextures, fraction: 1.0))
-            let layers = [
-                SceneLayer(color: bgColor, disparity: bgDisp, isForeground: false),
-                SceneLayer(color: fgColor, disparity: dispSharp, isForeground: true),
-            ]
-            return SpatialScene(layers: layers, imageAspect: aspect,
-                                subjectDisparity: subjectDisparity, depthScaleHint: depthScaleHint)
+                progress(ConversionProgress(stage: .buildingTextures, fraction: 1.0))
+                let layers = [
+                    SceneLayer(color: displayColor, disparity: bgDisp, isForeground: false,
+                               matte: revealBand, replacementColor: bgColor),
+                    SceneLayer(color: displayColor, disparity: dispSharp, isForeground: true,
+                               matte: fgMask, depthFlattening: 0.45),
+                ]
+                return SpatialScene(layers: layers, imageAspect: aspect,
+                                    subjectDisparity: subjectDisparity,
+                                    depthScaleHint: depthScaleHint)
+            }
         }
 
-        // Fallback: single layer (still benefits from the sharpened depth).
+        // No credible semantic subject: retain the detailed color image and use
+        // a gentler single layer rather than fabricating a foreground from an
+        // arbitrary bimodal depth histogram.
         progress(ConversionProgress(stage: .buildingTextures, fraction: 1.0))
-        let layer = SceneLayer(color: color, disparity: dispSharp, isForeground: false)
+        let layer = SceneLayer(color: displayColor, disparity: dispSharp, isForeground: false)
         return SpatialScene(layers: [layer], imageAspect: aspect,
-                            subjectDisparity: stats.subjectDisparity, depthScaleHint: depthScaleHint)
+                            subjectDisparity: stats.subjectDisparity,
+                            depthScaleHint: max(0.02, depthScaleHint * 0.55))
     }
 
     // MARK: - Masking
 
-    /// Returns a foreground mask (1 == subject) at the depth map's resolution, or
-    /// nil if no usable foreground/background split exists. Prefers Vision subject
-    /// lifting; falls back to an Otsu depth threshold.
+    /// Diagnostic helper used by the visual dump. Production conversion above
+    /// deliberately does not use the Otsu fallback: a semantic Vision matte is
+    /// required before making a separate foreground LDI layer.
     static func foregroundMask(image: CGImage, depth: DepthMap) -> [Float]? {
         if let subject = SubjectMasker.mask(for: image) {
             let sampled = SubjectMasker.resample(subject, toWidth: depth.width, toHeight: depth.height)

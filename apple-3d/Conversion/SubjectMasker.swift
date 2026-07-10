@@ -62,16 +62,32 @@ nonisolated enum SubjectMasker {
         return Mask(width: w, height: h, values: values)
     }
 
-    /// Nearest-samples the mask onto a `dstW × dstH` grid and returns the mean
-    /// coverage plus the sampled values (used to align with the low-res depth).
+    /// Bilinearly resamples the mask onto a `dstW × dstH` grid. The old nearest
+    /// path was fine for a depth statistic, but it visibly destroyed hair,
+    /// fingers, and pet fur when that reduced mask was later enlarged again.
+    /// Callers now keep the original-resolution result for rendering and use
+    /// this only where a differently sized grid is actually required.
     static func resample(_ mask: Mask, toWidth dstW: Int, toHeight dstH: Int) -> (values: [Float], coverage: Float) {
+        guard mask.width > 0, mask.height > 0, dstW > 0, dstH > 0 else {
+            return ([], 0)
+        }
         var out = [Float](repeating: 0, count: dstW * dstH)
         var covered = 0
         for y in 0..<dstH {
-            let sy = min(mask.height - 1, y * mask.height / dstH)
+            let sourceY = (Float(y) + 0.5) * Float(mask.height) / Float(dstH) - 0.5
+            let y0 = max(0, min(mask.height - 1, Int(floor(sourceY))))
+            let y1 = min(mask.height - 1, y0 + 1)
+            let fy = min(1, max(0, sourceY - Float(y0)))
             for x in 0..<dstW {
-                let sx = min(mask.width - 1, x * mask.width / dstW)
-                let v = mask.values[sy * mask.width + sx]
+                let sourceX = (Float(x) + 0.5) * Float(mask.width) / Float(dstW) - 0.5
+                let x0 = max(0, min(mask.width - 1, Int(floor(sourceX))))
+                let x1 = min(mask.width - 1, x0 + 1)
+                let fx = min(1, max(0, sourceX - Float(x0)))
+                let top = mask.values[y0 * mask.width + x0] * (1 - fx)
+                    + mask.values[y0 * mask.width + x1] * fx
+                let bottom = mask.values[y1 * mask.width + x0] * (1 - fx)
+                    + mask.values[y1 * mask.width + x1] * fx
+                let v = min(1, max(0, top * (1 - fy) + bottom * fy))
                 out[y * dstW + x] = v
                 if v > 0.5 { covered += 1 }
             }

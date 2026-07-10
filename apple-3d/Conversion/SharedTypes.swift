@@ -27,11 +27,39 @@ nonisolated struct DepthMap: Sendable {
 /// used to displace it in depth. M1 produces a single background layer;
 /// M2 adds an alpha-masked foreground layer on top.
 nonisolated struct SceneLayer: @unchecked Sendable {
-    /// `bgra8Unorm_srgb`. Premultiplied alpha for foreground layers.
+    /// sRGB photo color. Foreground alpha is supplied separately by `matte`.
     var color: MTLTexture
     /// `r16Float`, sampled with linear filtering (free bilinear upsample).
     var disparity: MTLTexture
+    /// Optional soft alpha matte. Foreground layers use it to preserve the
+    /// high-resolution Vision contour instead of baking a low-resolution alpha
+    /// into `color`. Background layers use it to identify pixels that should be
+    /// replaced by `replacementColor`.
+    var matte: MTLTexture?
+    /// Optional inpainted replacement sampled wherever `matte` is present.
+    /// Keeping this separate lets the normal image remain sharp outside the
+    /// small disocclusion band, even when the fill was generated at a lower
+    /// working resolution.
+    var replacementColor: MTLTexture?
     var isForeground: Bool
+    /// Pulls a layer's inferred relief toward the subject pivot. This suppresses
+    /// noisy depth wrinkles on an alpha-isolated subject without flattening the
+    /// rest of the photo.
+    var depthFlattening: Float
+
+    init(color: MTLTexture,
+         disparity: MTLTexture,
+         isForeground: Bool,
+         matte: MTLTexture? = nil,
+         replacementColor: MTLTexture? = nil,
+         depthFlattening: Float = 0) {
+        self.color = color
+        self.disparity = disparity
+        self.matte = matte
+        self.replacementColor = replacementColor
+        self.isForeground = isForeground
+        self.depthFlattening = depthFlattening
+    }
 }
 
 /// The finished conversion result handed to the renderer. Immutable after

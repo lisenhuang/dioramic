@@ -21,7 +21,11 @@ nonisolated final class ComputeKernels: @unchecked Sendable {
     private let holeColor: MTLComputePipelineState
     private let holeDisparity: MTLComputePipelineState
     private let foreground: MTLComputePipelineState
-    private let dilate: MTLComputePipelineState
+    private let dilateHorizontal: MTLComputePipelineState
+    private let dilateVertical: MTLComputePipelineState
+    private let erodeHorizontal: MTLComputePipelineState
+    private let erodeVertical: MTLComputePipelineState
+    private let maskBand: MTLComputePipelineState
 
     init() throws {
         let dev = MetalContext.shared.device
@@ -41,7 +45,11 @@ nonisolated final class ComputeKernels: @unchecked Sendable {
         holeColor = try make("makeHoleColor")
         holeDisparity = try make("makeHoleDisparity")
         foreground = try make("makeForegroundColor")
-        dilate = try make("dilateMask")
+        dilateHorizontal = try make("dilateMaskHorizontal")
+        dilateVertical = try make("dilateMaskVertical")
+        erodeHorizontal = try make("erodeMaskHorizontal")
+        erodeVertical = try make("erodeMaskVertical")
+        maskBand = try make("innerMaskBand")
         device = dev
         queue = q
     }
@@ -118,12 +126,40 @@ nonisolated final class ComputeKernels: @unchecked Sendable {
 
     func dilateMask(_ mask: MTLTexture, radius: Int) -> MTLTexture {
         let w = mask.width, h = mask.height
+        let a = texture(width: w, height: h, format: .r16Float)
         let out = texture(width: w, height: h, format: .r16Float)
         var r = Int32(radius)
         let cmd = queue.makeCommandBuffer()!
         withUnsafeBytes(of: &r) { p in
-            encode(cmd, dilate, textures: [mask, out], bytes: [(p.baseAddress!, 4)], width: w, height: h)
+            encode(cmd, dilateHorizontal, textures: [mask, a], bytes: [(p.baseAddress!, 4)], width: w, height: h)
+            encode(cmd, dilateVertical, textures: [a, out], bytes: [(p.baseAddress!, 4)], width: w, height: h)
         }
+        cmd.commit(); cmd.waitUntilCompleted()
+        return out
+    }
+
+    /// Separable min-filter used to turn a subject matte into just the narrow
+    /// internal band that can be exposed by our deliberately small parallax.
+    func erodeMask(_ mask: MTLTexture, radius: Int) -> MTLTexture {
+        let w = mask.width, h = mask.height
+        let a = texture(width: w, height: h, format: .r16Float)
+        let out = texture(width: w, height: h, format: .r16Float)
+        var r = Int32(radius)
+        let cmd = queue.makeCommandBuffer()!
+        withUnsafeBytes(of: &r) { p in
+            encode(cmd, erodeHorizontal, textures: [mask, a], bytes: [(p.baseAddress!, 4)], width: w, height: h)
+            encode(cmd, erodeVertical, textures: [a, out], bytes: [(p.baseAddress!, 4)], width: w, height: h)
+        }
+        cmd.commit(); cmd.waitUntilCompleted()
+        return out
+    }
+
+    /// `mask - eroded(mask)`: pixels inside the subject but within `radius` of
+    /// the real background. Only this strip needs a synthetic background fill.
+    func disocclusionBand(_ mask: MTLTexture, eroded: MTLTexture) -> MTLTexture {
+        let out = texture(width: mask.width, height: mask.height, format: .r16Float)
+        let cmd = queue.makeCommandBuffer()!
+        encode(cmd, maskBand, textures: [mask, eroded, out], width: mask.width, height: mask.height)
         cmd.commit(); cmd.waitUntilCompleted()
         return out
     }

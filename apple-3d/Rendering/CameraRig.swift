@@ -67,6 +67,6 @@ nonisolated enum CameraRig {
                         planeHalfSize: halfSize,
                         depthScale: tuning.depthScale * scene.depthScaleHint * depthSign,
                         subjectDisparity: scene.subjectDisparity,
-                        isForeground: 1)
+                        layerOptions: .zero)
     }
 }
