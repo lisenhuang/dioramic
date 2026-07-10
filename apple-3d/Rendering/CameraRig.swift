@@ -25,17 +25,24 @@ nonisolated enum CameraRig {
         ))
     }
 
-    /// Right-handed look-at.
-    static func lookAt(eye: SIMD3<Float>, center: SIMD3<Float>, up: SIMD3<Float>) -> simd_float4x4 {
-        let z = simd_normalize(eye - center)
-        let x = simd_normalize(simd_cross(up, z))
-        let y = simd_cross(z, x)
+    /// Off-axis (asymmetric) perspective frustum, RH, Metal NDC depth [0, 1].
+    /// Unlike a look-at that rotates toward a pivot, this keeps the image frame
+    /// fixed on screen as the eye translates — the "look through a window" effect
+    /// that makes the parallax read as depth rather than a tilting card.
+    static func frustum(left l: Float, right r: Float, bottom b: Float, top t: Float,
+                        near n: Float, far f: Float) -> simd_float4x4 {
         return simd_float4x4(columns: (
-            SIMD4<Float>(x.x, y.x, z.x, 0),
-            SIMD4<Float>(x.y, y.y, z.y, 0),
-            SIMD4<Float>(x.z, y.z, z.z, 0),
-            SIMD4<Float>(-simd_dot(x, eye), -simd_dot(y, eye), -simd_dot(z, eye), 1)
+            SIMD4<Float>(2 * n / (r - l), 0, 0, 0),
+            SIMD4<Float>(0, 2 * n / (t - b), 0, 0),
+            SIMD4<Float>((r + l) / (r - l), (t + b) / (t - b), f / (n - f), -1),
+            SIMD4<Float>(0, 0, f * n / (n - f), 0)
         ))
+    }
+
+    static func translation(_ t: SIMD3<Float>) -> simd_float4x4 {
+        var m = matrix_identity_float4x4
+        m.columns.3 = SIMD4<Float>(t.x, t.y, t.z, 1)
+        return m
     }
 
     /// Composes the uniforms for one frame.
@@ -45,20 +52,32 @@ nonisolated enum CameraRig {
                              scene: SpatialScene,
                              tuning: ParallaxTuning) -> Uniforms {
         let fovY = tuning.fovYDegrees * .pi / 180
-        // Distance so the unit-height plane exactly fills the vertical FOV.
+        // Distance so the fixed window (height 1) exactly fills the vertical FOV.
         let distance = 0.5 / tan(fovY * 0.5)
+        let near: Float = 0.1, far: Float = 10
 
+        // The window is the full drawable at z = 0 and stays fixed as the eye
+        // translates — this is what pins the frame in place.
+        let frameHalf = SIMD2<Float>(0.5 * drawableAspect, 0.5)
         let eye = SIMD3<Float>(offset.x * tuning.maxOffset,
                                offset.y * tuning.maxOffset,
                                distance)
-        let view = lookAt(eye: eye, center: .zero, up: SIMD3<Float>(0, 1, 0))
-        let proj = perspective(fovYRadians: fovY, aspect: drawableAspect, near: 0.05, far: 10)
-        let mvp = proj * view
 
-        // Fit the whole image inside the frustum (letterboxed on a black field).
+        let scale = near / distance
+        let proj = frustum(left: (-frameHalf.x - eye.x) * scale,
+                           right: (frameHalf.x - eye.x) * scale,
+                           bottom: (-frameHalf.y - eye.y) * scale,
+                           top: (frameHalf.y - eye.y) * scale,
+                           near: near, far: far)
+        let mvp = proj * translation(-eye)
+
+        // Fit the whole image inside the fixed frame (letterboxed). Overscan
+        // enlarges only the mesh so the background never exposes the frame edge
+        // as it shifts; the frame itself is unchanged.
         let imageAspect = max(0.01, scene.imageAspect)
-        let fit = min(drawableAspect / imageAspect, 1) * tuning.overscan
-        let halfSize = SIMD2<Float>(imageAspect * 0.5 * fit, 0.5 * fit)
+        let fitScale = min(1, drawableAspect / imageAspect)
+        let halfSize = SIMD2<Float>(imageAspect * 0.5 * fitScale,
+                                    0.5 * fitScale) * tuning.overscan
 
         let verts = Float(tuning.gridCells + 1)
         let depthSign: Float = tuning.invertDepth ? -1 : 1
