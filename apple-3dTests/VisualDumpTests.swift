@@ -2,9 +2,8 @@
 //  VisualDumpTests.swift
 //  apple-3dTests
 //
-//  Not a pass/fail test — runs a real photo through the pipeline and attaches
-//  PNGs (depth map + rendered viewpoints) to the test result so the output can
-//  be inspected visually. Run explicitly:
+//  Not a pass/fail test — runs photos through both pipelines and attaches PNGs
+//  so single-layer vs. layered output can be compared visually. Run explicitly:
 //    -only-testing:apple-3dTests/VisualDumpTests
 //  then extract with: xcrun xcresulttool export attachments ...
 //
@@ -20,34 +19,38 @@ import Foundation
 @MainActor
 struct VisualDumpTests {
 
-    @Test func dumpRenderedViewpoints() async throws {
+    @Test func compareSingleVsLayered() async throws {
         try #require(MetalContext.isSupported)
 
-        // A real photo with genuine depth (macOS default wallpaper), with a
-        // synthetic fallback if the host path isn't readable.
-        let image = VisualSupport.loadHostImage("/System/Library/CoreServices/DefaultDesktop.heic")
+        // Prefer a portrait (the reported failure case); fall back to the wallpaper.
+        let image = VisualSupport.loadHostImage("/tmp/apple3d_subject.jpg")
+            ?? VisualSupport.loadHostImage("/System/Library/CoreServices/DefaultDesktop.heic")
             ?? TestSupport.makeImage(width: 1024, height: 768)
 
-        // Attach the source so the render can be compared against it.
-        if let srcData = VisualSupport.pngData(image) {
-            Attachment.record(srcData, named: "source.png")
+        if let d = VisualSupport.pngData(image) { Attachment.record(d, named: "source.png") }
+
+        // The foreground mask actually used (Vision or the depth fallback).
+        let raw = try await DepthEstimator.shared.estimate(image)
+        let (depth, _) = DepthPostProcess.normalize(raw)
+        if let mask = LayeredStrategy.foregroundMask(image: image, depth: depth),
+           let d = VisualSupport.pngData(VisualSupport.grayImage(mask, w: depth.width, h: depth.height)) {
+            Attachment.record(d, named: "mask.png")
         }
 
-        let scene = try await SingleLayerStrategy().convert(
-            image: image, device: MetalContext.shared.device) { _ in }
+        let device = MetalContext.shared.device
+        try await dump(SingleLayerStrategy(), tag: "single", image: image, device: device)
+        try await dump(LayeredStrategy(), tag: "layered", image: image, device: device)
+    }
 
+    private func dump(_ strategy: some SceneConversionStrategy, tag: String,
+                      image: CGImage, device: MTLDevice) async throws {
+        let scene = try await strategy.convert(image: image, device: device) { _ in }
         let renderer = SpatialRenderer(scene: scene, motion: MotionParallaxController(), tuning: ParallaxTuning())
-        for (name, offset) in [("left", SIMD2<Float>(-1, 0)),
-                               ("center", SIMD2<Float>(0, 0)),
-                               ("right", SIMD2<Float>(1, 0))] {
-            let tex = try #require(renderer.renderOffscreen(width: 900, height: 1200, offset: offset))
+        // Strong offset so the artifact (or its absence) is obvious.
+        for (name, off) in [("left", SIMD2<Float>(-1, 0)), ("right", SIMD2<Float>(1, 0))] {
+            let tex = try #require(renderer.renderOffscreen(width: 900, height: 1200, offset: off))
             let data = try #require(VisualSupport.pngData(VisualSupport.bgraImage(tex)))
-            Attachment.record(data, named: "render_\(name).png")
-        }
-
-        if let layer = scene.backgroundLayer {
-            let data = try #require(VisualSupport.pngData(VisualSupport.r16GrayImage(layer.disparity)))
-            Attachment.record(data, named: "depth.png")
+            Attachment.record(data, named: "\(tag)_\(name).png")
         }
     }
 }
@@ -78,17 +81,9 @@ enum VisualSupport {
         return ctx.makeImage()!
     }
 
-    static func r16GrayImage(_ texture: MTLTexture) -> CGImage {
-        let w = texture.width, h = texture.height
-        var half = [UInt16](repeating: 0, count: w * h)
-        half.withUnsafeMutableBytes {
-            texture.getBytes($0.baseAddress!, bytesPerRow: w * 2,
-                             from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
-        }
+    static func grayImage(_ values: [Float], w: Int, h: Int) -> CGImage {
         var gray = [UInt8](repeating: 0, count: w * h)
-        for i in 0..<(w * h) {
-            gray[i] = UInt8(max(0, min(255, Float(Float16(bitPattern: half[i])) * 255)))
-        }
+        for i in 0..<(w * h) { gray[i] = UInt8(max(0, min(255, values[i] * 255))) }
         let cs = CGColorSpaceCreateDeviceGray()
         let ctx = CGContext(data: &gray, width: w, height: h, bitsPerComponent: 8,
                             bytesPerRow: w, space: cs, bitmapInfo: CGImageAlphaInfo.none.rawValue)!

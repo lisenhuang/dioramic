@@ -122,15 +122,18 @@ final class SpatialRenderer: NSObject, MTKViewDelegate {
               !scene.layers.isEmpty else {
             return
         }
-        var uniforms = CameraRig.makeUniforms(offset: offset,
-                                              drawableAspect: aspect,
-                                              scene: scene,
-                                              tuning: tuning)
+        let base = CameraRig.makeUniforms(offset: offset,
+                                          drawableAspect: aspect,
+                                          scene: scene,
+                                          tuning: tuning)
         encoder.setRenderPipelineState(pipeline)
         encoder.setDepthStencilState(depthState)
         encoder.setCullMode(.none)
         for layer in scene.layers {
+            var uniforms = base
+            uniforms.isForeground = layer.isForeground ? 1 : 0
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
             encoder.setVertexTexture(layer.disparity, index: 0)
             encoder.setFragmentTexture(layer.color, index: 0)
             encoder.drawIndexedPrimitives(type: .triangle,

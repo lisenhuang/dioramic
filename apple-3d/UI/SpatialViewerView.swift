@@ -55,6 +55,11 @@ struct SpatialViewerView: View {
         }
     }
 
+    private var qualityBinding: Binding<AppModel.Quality> {
+        Binding(get: { app.quality },
+                set: { newValue in Task { await app.reconvert(quality: newValue) } })
+    }
+
     private var overlay: some View {
         VStack {
             HStack {
@@ -65,6 +70,13 @@ struct SpatialViewerView: View {
                         .shadow(radius: 4)
                 }
                 Spacer()
+                Picker("Quality", selection: qualityBinding) {
+                    ForEach(AppModel.Quality.allCases, id: \.self) { q in
+                        Text(q.rawValue).tag(q)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .fixedSize()
             }
             .padding()
 

@@ -1,0 +1,183 @@
+//
+//  DepthKernels.metal
+//  apple-3d
+//
+//  Compute kernels for the M2 layered pipeline: upsample/sharpen the depth map,
+//  feather the subject mask, and inpaint (diffusion-fill) the background color
+//  and depth behind the subject so tilting reveals plausible background instead
+//  of stretching the foreground.
+//
+
+#include <metal_stdlib>
+using namespace metal;
+
+// Bilinear upsample of the low-res disparity to the working resolution.
+kernel void upsampleDisparity(texture2d<float, access::sample> lowDisp [[texture(0)]],
+                              texture2d<float, access::write> outDisp [[texture(1)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+    uint w = outDisp.get_width(), h = outDisp.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
+    float2 uv = (float2(gid) + 0.5) / float2(w, h);
+    outDisp.write(float4(lowDisp.sample(s, uv).r), gid);
+}
+
+// Joint-bilateral filter: smooth disparity while preserving edges that align
+// with color edges in the guide image. Sharpens the fuzzy depth boundary.
+kernel void jointBilateralDisparity(texture2d<float, access::read> dispIn [[texture(0)]],
+                                    texture2d<float, access::read> guide [[texture(1)]],
+                                    texture2d<float, access::write> dispOut [[texture(2)]],
+                                    constant float &rangeSigma [[buffer(0)]],
+                                    uint2 gid [[thread_position_in_grid]]) {
+    uint w = dispIn.get_width(), h = dispIn.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float3 gc = guide.read(gid).rgb;
+    float centerD = dispIn.read(gid).r;
+    const int R = 3;
+    const float spatialSigma = 2.0;
+    float sumW = 0, sumD = 0;
+    for (int dy = -R; dy <= R; dy++) {
+        for (int dx = -R; dx <= R; dx++) {
+            int2 p = int2(gid) + int2(dx, dy);
+            if (p.x < 0 || p.y < 0 || p.x >= int(w) || p.y >= int(h)) continue;
+            float3 nc = guide.read(uint2(p)).rgb;
+            float nd = dispIn.read(uint2(p)).r;
+            float spatial = exp(-float(dx * dx + dy * dy) / (2.0 * spatialSigma * spatialSigma));
+            float cdiff = distance(gc, nc);
+            float range = exp(-(cdiff * cdiff) / (2.0 * rangeSigma * rangeSigma));
+            float wgt = spatial * range;
+            sumW += wgt;
+            sumD += wgt * nd;
+        }
+    }
+    dispOut.write(float4(sumW > 0 ? sumD / sumW : centerD), gid);
+}
+
+// One diffusion-fill pass over RGBA color, where alpha < 0.5 marks a hole.
+// Hole pixels adopt the weighted average of their known neighbours; the filled
+// region grows inward one ring per pass.
+kernel void diffusionFillColor(texture2d<float, access::read> src [[texture(0)]],
+                               texture2d<float, access::write> dst [[texture(1)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    uint w = src.get_width(), h = src.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float4 c = src.read(gid);
+    if (c.a >= 0.5) { dst.write(c, gid); return; }        // known: passthrough
+
+    float3 sum = 0;
+    float wsum = 0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            int2 p = int2(gid) + int2(dx, dy);
+            if (p.x < 0 || p.y < 0 || p.x >= int(w) || p.y >= int(h)) continue;
+            float4 nc = src.read(uint2(p));
+            if (nc.a >= 0.5) {
+                float wt = (dx == 0 || dy == 0) ? 1.0 : 0.7071;
+                sum += nc.rgb * wt;
+                wsum += wt;
+            }
+        }
+    }
+    dst.write(wsum > 0 ? float4(sum / wsum, 1.0) : c, gid);
+}
+
+// Same diffusion fill for a scalar packed as (R = value, A = validity).
+kernel void diffusionFillScalar(texture2d<float, access::read> src [[texture(0)]],
+                                texture2d<float, access::write> dst [[texture(1)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+    uint w = src.get_width(), h = src.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float4 c = src.read(gid);
+    if (c.a >= 0.5) { dst.write(c, gid); return; }
+
+    float sum = 0, wsum = 0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            int2 p = int2(gid) + int2(dx, dy);
+            if (p.x < 0 || p.y < 0 || p.x >= int(w) || p.y >= int(h)) continue;
+            float4 nc = src.read(uint2(p));
+            if (nc.a >= 0.5) {
+                float wt = (dx == 0 || dy == 0) ? 1.0 : 0.7071;
+                sum += nc.r * wt;
+                wsum += wt;
+            }
+        }
+    }
+    dst.write(wsum > 0 ? float4(sum / wsum, 0, 0, 1.0) : c, gid);
+}
+
+// 3x3 box blur of a single-channel (R) texture — used to feather the mask.
+kernel void boxBlurR(texture2d<float, access::read> src [[texture(0)]],
+                     texture2d<float, access::write> dst [[texture(1)]],
+                     uint2 gid [[thread_position_in_grid]]) {
+    uint w = src.get_width(), h = src.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float sum = 0, n = 0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            int2 p = int2(gid) + int2(dx, dy);
+            if (p.x < 0 || p.y < 0 || p.x >= int(w) || p.y >= int(h)) continue;
+            sum += src.read(uint2(p)).r;
+            n += 1;
+        }
+    }
+    dst.write(float4(n > 0 ? sum / n : 0), gid);
+}
+
+// Builds the background-fill init: RGB from the color image, alpha = 0 inside
+// the (dilated) subject hole so those pixels get inpainted.
+kernel void makeHoleColor(texture2d<float, access::read> color [[texture(0)]],
+                          texture2d<float, access::read> holeMask [[texture(1)]],
+                          texture2d<float, access::write> dst [[texture(2)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    uint w = color.get_width(), h = color.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float hole = holeMask.read(gid).r;             // 1 == subject region to remove
+    float3 rgb = color.read(gid).rgb;
+    dst.write(float4(rgb, hole > 0.5 ? 0.0 : 1.0), gid);
+}
+
+// Builds the background-disparity fill init: (R = disparity, A = validity).
+kernel void makeHoleDisparity(texture2d<float, access::read> disp [[texture(0)]],
+                              texture2d<float, access::read> holeMask [[texture(1)]],
+                              texture2d<float, access::write> dst [[texture(2)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+    uint w = disp.get_width(), h = disp.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float hole = holeMask.read(gid).r;
+    float d = disp.read(gid).r;
+    dst.write(float4(d, 0, 0, hole > 0.5 ? 0.0 : 1.0), gid);
+}
+
+// Foreground layer color: RGB from the image, straight alpha = feathered mask.
+kernel void makeForegroundColor(texture2d<float, access::read> color [[texture(0)]],
+                                texture2d<float, access::read> mask [[texture(1)]],
+                                texture2d<float, access::write> dst [[texture(2)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+    uint w = color.get_width(), h = color.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float3 rgb = color.read(gid).rgb;
+    float a = mask.read(gid).r;
+    dst.write(float4(rgb, a), gid);
+}
+
+// Dilates a binary-ish mask (R) by taking the max over a radius.
+kernel void dilateMask(texture2d<float, access::read> src [[texture(0)]],
+                       texture2d<float, access::write> dst [[texture(1)]],
+                       constant int &radius [[buffer(0)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+    uint w = src.get_width(), h = src.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float m = 0;
+    for (int dy = -radius; dy <= radius; dy++) {
+        for (int dx = -radius; dx <= radius; dx++) {
+            int2 p = int2(gid) + int2(dx, dy);
+            if (p.x < 0 || p.y < 0 || p.x >= int(w) || p.y >= int(h)) continue;
+            m = max(m, src.read(uint2(p)).r);
+        }
+    }
+    dst.write(float4(m), gid);
+}

@@ -66,6 +66,7 @@ nonisolated enum CameraRig {
                         gridVerts: SIMD2<Float>(verts, verts),
                         planeHalfSize: halfSize,
                         depthScale: tuning.depthScale * scene.depthScaleHint * depthSign,
-                        subjectDisparity: scene.subjectDisparity)
+                        subjectDisparity: scene.subjectDisparity,
+                        isForeground: 1)
     }
 }

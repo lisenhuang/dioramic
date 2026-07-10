@@ -12,19 +12,34 @@ import Accelerate
 
 nonisolated enum TextureFactory {
 
+    /// Decodes into a canonical RGBA8/sRGB buffer and uploads explicitly, so the
+    /// channel order is identical regardless of the source image's byte order
+    /// (MTKTextureLoader can otherwise produce R/B-swapped textures).
     static func colorTexture(from image: CGImage, device: MTLDevice) throws -> MTLTexture {
-        let loader = MTKTextureLoader(device: device)
-        let options: [MTKTextureLoader.Option: Any] = [
-            .SRGB: true,
-            .textureUsage: MTLTextureUsage.shaderRead.rawValue,
-            .textureStorageMode: MTLStorageMode.private.rawValue,
-            .generateMipmaps: false,
-        ]
-        do {
-            return try loader.newTexture(cgImage: image, options: options)
-        } catch {
+        let w = image.width, h = image.height
+        let bytesPerRow = w * 4
+        var data = [UInt8](repeating: 0, count: bytesPerRow * h)
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        guard let ctx = CGContext(data: &data, width: w, height: h, bitsPerComponent: 8,
+                                  bytesPerRow: bytesPerRow, space: cs,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                                    | CGBitmapInfo.byteOrder32Big.rawValue) else {   // R,G,B,A in memory
             throw ConversionError.textureCreationFailed
         }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm_srgb, width: w, height: h, mipmapped: false)
+        desc.usage = .shaderRead
+        desc.storageMode = .shared
+        guard let tex = device.makeTexture(descriptor: desc) else {
+            throw ConversionError.textureCreationFailed
+        }
+        data.withUnsafeBytes {
+            tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0,
+                        withBytes: $0.baseAddress!, bytesPerRow: bytesPerRow)
+        }
+        return tex
     }
 
     static func disparityTexture(from map: DepthMap, device: MTLDevice) throws -> MTLTexture {

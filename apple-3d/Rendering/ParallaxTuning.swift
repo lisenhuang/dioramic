@@ -42,4 +42,5 @@ nonisolated struct Uniforms {
     var planeHalfSize: SIMD2<Float>
     var depthScale: Float
     var subjectDisparity: Float
+    var isForeground: Float
 }

@@ -18,6 +18,7 @@ struct Uniforms {
     float2   planeHalfSize;    // half extents of the image plane in world units
     float    depthScale;       // world-z per unit disparity
     float    subjectDisparity; // pivot disparity, pinned to z = 0
+    float    isForeground;     // 1 for alpha-masked foreground layers, else 0
 };
 
 struct VSOut {
@@ -47,11 +48,15 @@ vertex VSOut spatialVertex(uint vid [[vertex_id]],
 }
 
 fragment float4 spatialFragment(VSOut in [[stage_in]],
+                                constant Uniforms &u [[buffer(0)]],
                                 texture2d<float, access::sample> colorTex [[texture(0)]]) {
     constexpr sampler smp(filter::linear, address::clamp_to_edge);
     float4 c = colorTex.sample(smp, in.uv);
-    if (c.a < 0.01) {
-        discard_fragment();   // transparent regions of the M2 foreground layer
+    // Foreground layers tear at their (feathered) mask edge; background layers
+    // are always opaque so they fill behind the foreground.
+    if (u.isForeground > 0.5) {
+        if (c.a < 0.01) discard_fragment();
+        return c;
     }
-    return c;
+    return float4(c.rgb, 1.0);
 }
