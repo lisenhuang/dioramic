@@ -234,3 +234,47 @@ kernel void innerMaskBand(texture2d<float, access::read> mask [[texture(0)]],
     float band = max(0.0, mask.read(gid).r - eroded.read(gid).r);
     dst.write(float4(band), gid);
 }
+
+kernel void invertMaskR(texture2d<float, access::read> src [[texture(0)]],
+                        texture2d<float, access::write> dst [[texture(1)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    uint w = src.get_width(), h = src.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    dst.write(float4(clamp(1.0 - src.read(gid).r, 0.0, 1.0)), gid);
+}
+
+// Matte decontamination — the core ghost-edge fix.
+//
+// A silhouette pixel of the original photo is already a mixture of the subject
+// and the background it was shot against: C = a*F + (1-a)*B. Compositing that
+// raw pixel over a *shifted* background leaves a copy of the ORIGINAL
+// background fused to the subject's rim, which then slides around with the
+// subject — the ghost outline. Recovering the pure foreground colour
+//
+//     F = (C - (1 - a) * B) / a
+//
+// makes the later composite a*F + (1-a)*B_new algebraically exact, so the rim
+// carries no stale background at all. B comes from the inpainted background,
+// which may be lower resolution; it is smooth in this band, so sampling it
+// bilinearly costs nothing visually.
+kernel void decontaminateForeground(texture2d<float, access::read> color [[texture(0)]],
+                                    texture2d<float, access::read> matte [[texture(1)]],
+                                    texture2d<float, access::sample> background [[texture(2)]],
+                                    texture2d<float, access::write> dst [[texture(3)]],
+                                    uint2 gid [[thread_position_in_grid]]) {
+    uint w = color.get_width(), h = color.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    constexpr sampler smp(filter::linear, address::clamp_to_edge, coord::normalized);
+
+    float3 C = color.read(gid).rgb;
+    float a = clamp(matte.read(gid).r, 0.0, 1.0);
+    float2 uv = (float2(gid) + 0.5) / float2(w, h);
+    float3 B = background.sample(smp, uv).rgb;
+
+    // The division is only conditioned where the subject actually contributes.
+    // Below that the pixel is nearly invisible anyway, so fading back to the
+    // observed colour is both safer and visually identical.
+    float3 F = clamp((C - (1.0 - a) * B) / max(a, 0.2), 0.0, 1.0);
+    float trust = smoothstep(0.02, 0.4, a);
+    dst.write(float4(mix(C, F, trust), 1.0), gid);
+}

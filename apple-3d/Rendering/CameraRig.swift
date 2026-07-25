@@ -71,13 +71,36 @@ nonisolated enum CameraRig {
                            near: near, far: far)
         let mvp = proj * translation(-eye)
 
-        // Fit the whole image inside the fixed frame (letterboxed). Overscan
-        // enlarges only the mesh so the background never exposes the frame edge
-        // as it shifts; the frame itself is unchanged.
+        // Fit the whole image inside the fixed frame (letterboxed).
         let imageAspect = max(0.01, scene.imageAspect)
         let fitScale = min(1, drawableAspect / imageAspect)
-        let halfSize = SIMD2<Float>(imageAspect * 0.5 * fitScale,
-                                    0.5 * fitScale) * tuning.overscan
+        let fitted = SIMD2<Float>(imageAspect * 0.5 * fitScale, 0.5 * fitScale)
+
+        // A depth-displaced plane does not keep its outline. Everything behind
+        // the pivot is farther from the eye, so it projects *smaller* — the
+        // photo's border creeps inward and opens a black gap along the frame,
+        // widening as the depth strength goes up. Enlarge the mesh by exactly
+        // that worst-case shrink plus its sideways slide at full tilt, rather
+        // than guessing with a fixed margin that silently stops being enough.
+        let behindPivot = max(0, min(1, scene.subjectDisparity))
+            * abs(tuning.depthScale * scene.depthScaleHint)
+        let shrink = (distance + behindPivot) / distance
+        let slide = tuning.maxOffset * behindPivot / distance
+        //
+        // Only axes the photo actually fills are held to this. A panorama shown
+        // on a tall screen is deliberately letterboxed, and "covering" the frame
+        // there would zoom it 2-3x and throw away the composition; its bars are
+        // meant to be there.
+        var cover: Float = 1
+        if fitted.x >= frameHalf.x * 0.9 {
+            cover = max(cover, (frameHalf.x * shrink + slide) / fitted.x)
+        }
+        if fitted.y >= frameHalf.y * 0.9 {
+            cover = max(cover, (frameHalf.y * shrink + slide) / fitted.y)
+        }
+        // Uniform so the photo keeps its aspect ratio; overscan is now just a
+        // floor, and the cap keeps a pathological depth map from zooming far in.
+        let halfSize = fitted * min(1.45, max(tuning.overscan, cover))
 
         let verts = Float(tuning.gridCells + 1)
         let depthSign: Float = tuning.invertDepth ? -1 : 1

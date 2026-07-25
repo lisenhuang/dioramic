@@ -22,9 +22,17 @@ nonisolated struct LayeredStrategy: SceneConversionStrategy {
     /// Resolution for depth refinement and the narrow disocclusion fill.
     var workingLongEdge: Int = 1536
     /// Upper bound for the inside-subject band that can be revealed by the
-    /// deliberately small camera move. The diffusion fallback is never asked to
-    /// invent an entire person-sized background.
-    var maximumFillRadius: Int = 18
+    /// camera move. The diffusion fallback is never asked to invent an entire
+    /// person-sized background. Sized against `ParallaxTuning.depthScale` and
+    /// `maxOffset`: a stronger effect uncovers a wider strip.
+    var maximumFillRadius: Int = 34
+    /// Unmix the subject's rim colour against the background it will composite
+    /// over. Disabled only to A/B the ghost-edge fix in the visual dump.
+    var decontaminateEdges: Bool = true
+    /// Supplies the subject matte in place of Vision. The Simulator has no
+    /// subject lifting, so without this the visual dump silently exercises the
+    /// single-layer fallback instead of the layered path it means to inspect.
+    var subjectMaskOverride: SubjectMasker.Mask?
 
     func convert(
         image: CGImage,
@@ -61,7 +69,7 @@ nonisolated struct LayeredStrategy: SceneConversionStrategy {
         // landscapes and screenshots often pass that test yet make a destructive
         // fake foreground layer.
         progress(ConversionProgress(stage: .maskingSubject, fraction: 0.45))
-        if let subject = SubjectMasker.mask(for: display) {
+        if let subject = subjectMaskOverride ?? SubjectMasker.mask(for: display) {
             let displayMaskValues = SubjectMasker.resample(
                 subject, toWidth: display.width, toHeight: display.height)
             if displayMaskValues.coverage > 0.03, displayMaskValues.coverage < 0.90 {
@@ -75,30 +83,62 @@ nonisolated struct LayeredStrategy: SceneConversionStrategy {
                 let maskDisplay = kernels.scalarTexture(
                     displayMaskValues.values, width: display.width, height: display.height)
 
-                // 4. Only the inner edge band can be exposed at our maximum
-                // parallax. Fill it from the real background and leave the deep
-                // interior covered by the semantic foreground layer.
+                // 4. Background fill. The hole is dilated first: pixels just
+                // outside the contour still carry blended-in subject colour, and
+                // seeding the diffusion from them smears the subject back into
+                // the fill — a ghost of the silhouette that reappears the moment
+                // the layers separate.
                 progress(ConversionProgress(stage: .inpainting, fraction: 0.60))
-                let fillRadius = min(maximumFillRadius, max(6, W / 160))
-                let eroded = kernels.erodeMask(maskWork, radius: fillRadius)
-                let revealBand = kernels.disocclusionBand(maskWork, eroded: eroded)
-                let fillIterations = fillRadius + 2
+                let workLong = max(W, H)
+                let uncovered = ParallaxTuning().maxDisocclusionFraction * Float(workLong)
+                let fillRadius = min(maximumFillRadius, max(12, Int(uncovered.rounded(.up)) + 2))
+                let spillRadius = max(2, workLong / 400)
+                let fillHole = kernels.dilateMask(maskWork, radius: spillRadius)
+                let fillIterations = fillRadius + spillRadius + 2
                 let bgColor = kernels.inpaintColor(
-                    workingColor, holeMask: maskWork, iterations: fillIterations)
+                    workingColor, holeMask: fillHole, iterations: fillIterations)
                 let bgDisp = kernels.inpaintDisparity(
-                    dispSharp, holeMask: maskWork, iterations: fillIterations)
+                    dispSharp, holeMask: fillHole, iterations: fillIterations)
 
-                // 5. A one-pixel softening avoids a hard matte seam while
-                // retaining the original high-resolution Vision contour.
+                // The replaceable band runs from just outside the contour (to
+                // cover that same spill) to `fillRadius` inside it, which is the
+                // most the camera move can uncover.
+                let eroded = kernels.erodeMask(maskWork, radius: fillRadius)
+                let revealBand = kernels.disocclusionBand(fillHole, eroded: eroded)
+
+                // 5. Push the subject's own depth a few pixels past its contour
+                // so the soft rim travels rigidly with the subject instead of
+                // sliding down to background depth mid-edge, which reads as a
+                // doubled outline.
+                let edgeRadius = max(4, workLong / 256)
+                let fgDisp = kernels.inpaintDisparity(
+                    dispSharp, holeMask: kernels.invertMask(maskWork), iterations: edgeRadius)
+
+                // 6. Edge treatment, in the order compositors use: choke, feather,
+                // unmix.
+                //
+                // Vision's contour is close but essentially binary, and it tends
+                // to enclose a thin ring of the background. Because that ring is
+                // opaque in the matte it rides along with the subject as a hard
+                // outline — the ghost. Choking pulls the contour inside it; the
+                // feather then removes the resulting stair-step *and* creates the
+                // partial-coverage band that the unmixing needs to work on.
                 progress(ConversionProgress(stage: .buildingTextures, fraction: 0.85))
-                let fgMask = kernels.featherMask(maskDisplay, iterations: 1)
+                let displayLong = max(display.width, display.height)
+                let chokeRadius = max(1, displayLong / 1400)
+                let choked = kernels.erodeMask(maskDisplay, radius: chokeRadius)
+                let fgMask = kernels.featherMask(choked, iterations: 2)
+                let fgColor = decontaminateEdges
+                    ? kernels.decontaminateForeground(
+                        color: displayColor, matte: fgMask, background: bgColor)
+                    : displayColor
 
                 progress(ConversionProgress(stage: .buildingTextures, fraction: 1.0))
                 let layers = [
                     SceneLayer(color: displayColor, disparity: bgDisp, isForeground: false,
                                matte: revealBand, replacementColor: bgColor),
-                    SceneLayer(color: displayColor, disparity: dispSharp, isForeground: true,
-                               matte: fgMask, depthFlattening: 0.45),
+                    SceneLayer(color: fgColor, disparity: fgDisp, isForeground: true,
+                               matte: fgMask, depthFlattening: 0.25),
                 ]
                 return SpatialScene(layers: layers, imageAspect: aspect,
                                     subjectDisparity: subjectDisparity,

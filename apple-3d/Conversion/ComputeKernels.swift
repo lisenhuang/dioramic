@@ -26,6 +26,8 @@ nonisolated final class ComputeKernels: @unchecked Sendable {
     private let erodeHorizontal: MTLComputePipelineState
     private let erodeVertical: MTLComputePipelineState
     private let maskBand: MTLComputePipelineState
+    private let invert: MTLComputePipelineState
+    private let decontaminate: MTLComputePipelineState
 
     init() throws {
         let dev = MetalContext.shared.device
@@ -50,17 +52,31 @@ nonisolated final class ComputeKernels: @unchecked Sendable {
         erodeHorizontal = try make("erodeMaskHorizontal")
         erodeVertical = try make("erodeMaskVertical")
         maskBand = try make("innerMaskBand")
+        invert = try make("invertMaskR")
+        decontaminate = try make("decontaminateForeground")
         device = dev
         queue = q
     }
 
     // MARK: - Texture helpers
 
-    func texture(width: Int, height: Int, format: MTLPixelFormat) -> MTLTexture {
-        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width, height: height, mipmapped: false)
+    func texture(width: Int, height: Int, format: MTLPixelFormat, mipmapped: Bool = false) -> MTLTexture {
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width, height: height, mipmapped: mipmapped)
         d.usage = [.shaderRead, .shaderWrite]
         d.storageMode = .shared
         return device.makeTexture(descriptor: d)!
+    }
+
+    /// Fills levels 1…n after a kernel has written level 0. Needed for any
+    /// texture the renderer samples, so minified detail stays anti-aliased.
+    private func generateMipmaps(_ texture: MTLTexture) {
+        guard texture.mipmapLevelCount > 1,
+              let cmd = queue.makeCommandBuffer(),
+              let blit = cmd.makeBlitCommandEncoder() else { return }
+        blit.generateMipmaps(for: texture)
+        blit.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
     }
 
     /// Uploads a scalar Float map into an r16Float texture.
@@ -206,6 +222,28 @@ nonisolated final class ComputeKernels: @unchecked Sendable {
         }
         cmd.commit(); cmd.waitUntilCompleted()
         return a
+    }
+
+    func invertMask(_ mask: MTLTexture) -> MTLTexture {
+        let out = texture(width: mask.width, height: mask.height, format: .r16Float)
+        let cmd = queue.makeCommandBuffer()!
+        encode(cmd, invert, textures: [mask, out], width: mask.width, height: mask.height)
+        cmd.commit(); cmd.waitUntilCompleted()
+        return out
+    }
+
+    /// Recovers the unmixed subject colour at the silhouette so compositing it
+    /// over a shifted background leaves no trace of the original background.
+    /// `matte` must be the exact alpha the renderer will composite with, and
+    /// `background` the inpainted background (any resolution).
+    func decontaminateForeground(color: MTLTexture, matte: MTLTexture, background: MTLTexture) -> MTLTexture {
+        let w = color.width, h = color.height
+        let out = texture(width: w, height: h, format: .rgba8Unorm_srgb, mipmapped: true)
+        let cmd = queue.makeCommandBuffer()!
+        encode(cmd, decontaminate, textures: [color, matte, background, out], width: w, height: h)
+        cmd.commit(); cmd.waitUntilCompleted()
+        generateMipmaps(out)
+        return out
     }
 
     func makeForegroundColor(_ color: MTLTexture, mask: MTLTexture) -> MTLTexture {

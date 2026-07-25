@@ -37,9 +37,41 @@ struct VisualDumpTests {
             Attachment.record(d, named: "mask.png")
         }
 
+        // The real Vision matte at its native resolution, plus how soft it is.
+        // A hard contour and a soft one need completely different edge handling.
+        if let subject = SubjectMasker.mask(for: image) {
+            if let d = VisualSupport.pngData(
+                VisualSupport.grayImage(subject.values, w: subject.width, h: subject.height)) {
+                Attachment.record(d, named: "vision_matte.png")
+            }
+            var soft = 0, inside = 0
+            for v in subject.values {
+                if v > 0.02 && v < 0.98 { soft += 1 }
+                if v >= 0.98 { inside += 1 }
+            }
+            let pct = Double(soft) / Double(max(1, subject.values.count)) * 100
+            let report = "size=\(subject.width)x\(subject.height) soft=\(soft) (\(String(format: "%.3f", pct))%) opaque=\(inside)"
+            Attachment.record(Data(report.utf8), named: "matte_stats.txt")
+        }
+
         let device = MetalContext.shared.device
         try await dump(SingleLayerStrategy(), tag: "single", image: image, device: device)
-        try await dump(LayeredStrategy(), tag: "layered", image: image, device: device)
+
+        // Vision subject lifting is unavailable in the Simulator, so stand in a
+        // depth-derived matte. Without it both "layered" runs below quietly fall
+        // back to a single layer and the comparison shows nothing.
+        let stand = try await VisualSupport.standInMask(for: image)
+        if let d = VisualSupport.pngData(
+            VisualSupport.grayImage(stand.values, w: stand.width, h: stand.height)) {
+            Attachment.record(d, named: "standin_matte.png")
+        }
+
+        // Identical scenes apart from the rim treatment, so the ghost-edge fix
+        // can be compared directly rather than against a differently tuned run.
+        try await dump(LayeredStrategy(decontaminateEdges: false, subjectMaskOverride: stand),
+                       tag: "ghosted", image: image, device: device)
+        try await dump(LayeredStrategy(subjectMaskOverride: stand),
+                       tag: "layered", image: image, device: device)
     }
 
     private func dump(_ strategy: some SceneConversionStrategy, tag: String,
@@ -56,6 +88,22 @@ struct VisualDumpTests {
 }
 
 enum VisualSupport {
+    /// A Vision-shaped matte derived from depth, at the image's own resolution.
+    /// Only a stand-in for inspecting the layered path where subject lifting is
+    /// unavailable — production still requires a real semantic matte.
+    static func standInMask(for image: CGImage) async throws -> SubjectMasker.Mask {
+        let raw = try await DepthEstimator.shared.estimate(image)
+        let (depth, _) = DepthPostProcess.normalize(raw)
+        let threshold = LayeredStrategy.otsuThreshold(depth.values)
+        let values = depth.values.map { $0 > threshold ? Float(1) : Float(0) }
+        let coarse = SubjectMasker.Mask(width: depth.width, height: depth.height, values: values)
+        let scaled = SubjectMasker.resample(coarse, toWidth: image.width, toHeight: image.height)
+        // Re-binarize: a real subject matte has a hard contour, and keeping the
+        // resample's ramp would make the edge look better than it really is.
+        return SubjectMasker.Mask(width: image.width, height: image.height,
+                                  values: scaled.values.map { $0 > 0.5 ? Float(1) : Float(0) })
+    }
+
     static func loadHostImage(_ path: String) -> CGImage? {
         guard FileManager.default.isReadableFile(atPath: path),
               let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) else { return nil }
